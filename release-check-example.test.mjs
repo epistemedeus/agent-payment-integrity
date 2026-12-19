@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { TOOL_VERSION } from "./integrity.mjs";
 
-test("release-check sample separates the same 402 from different output guarantees", () => {
+test("release-check verifies the encoded sample metadata and separates output guarantees", () => {
   const entry = fileURLToPath(new URL("./examples/release-check.mjs", import.meta.url));
   const { sample, checkerVersion, buyerRequirement, operation, revisions, notTested } =
     JSON.parse(execFileSync(process.execPath, [entry], { encoding: "utf8", timeout: 5000 }));

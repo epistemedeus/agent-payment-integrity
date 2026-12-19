@@ -10,8 +10,13 @@ const unsigned = Buffer.from(JSON.stringify({
   x402Version: 2,
   resource: { url: origin + route, mimeType: "application/json" },
   accepts: [{ scheme: "exact", network: "eip155:8453", amount: "10000", asset,
-    payTo: "0x1111111111111111111111111111111111111111", maxTimeoutSeconds: 300 }],
+    payTo: "0x1111111111111111111111111111111111111111", maxTimeoutSeconds: 300,
+    extra: { name: "USD Coin", version: "2" } }],
 })).toString("base64url");
+
+// Check the encoded sample only. These illustrative values do not verify a live token.
+const offer = JSON.parse(Buffer.from(unsigned, "base64url").toString("utf8")).accepts[0];
+assert.deepEqual(offer.extra, { name: "USD Coin", version: "2" });
 
 async function assess(revision, guaranteesId) {
   const schema = {
