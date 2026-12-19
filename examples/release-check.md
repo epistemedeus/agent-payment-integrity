@@ -2,7 +2,8 @@
 
 **Sample only.** This is a fictional `GET /watch` operation. Run it without a
 seller account or a wallet. It does not make an HTTP request, buy an API result
-or represent a completed customer job.
+or represent a completed customer job. The token name and version are illustrative.
+Passing this example does not establish live service availability or payment readiness.
 
 The buyer needs `deliverable.watch_id` to keep using the watch. Both revisions
 return the same simulated, correctly bound unsigned payment challenge. Both
