@@ -39,7 +39,7 @@ export async function assertWorkspaceOut(cwd, out, deps = {}) {
   const realpath = deps.realpath || fs.realpath;
   const workspace = await realpath(cwd);
   const target = path.resolve(workspace, out);
-  if (escapesWorkspace(workspace, target) || target === workspace) {
+  if (escapesWorkspace(workspace, target) || target === workspace || out.endsWith("/.")) {
     throw new Error("out must be a workspace-relative file without parent segments");
   }
 
@@ -69,6 +69,7 @@ export async function assertWorkspaceOut(cwd, out, deps = {}) {
   try {
     const st = await lstat(target);
     if (st.isSymbolicLink()) throw new Error("out must not be a symlink");
+    if (!st.isFile()) throw new Error("out must be a regular file");
   } catch (error) {
     if (error.code !== "ENOENT") throw error;
   }
@@ -189,9 +190,29 @@ export function summaryText({ inputs, ok, findingCount }) {
   ].join("\n");
 }
 
-function countSarifFindings(payload) {
-  const runs = Array.isArray(payload?.runs) ? payload.runs : [];
-  return runs.reduce((total, run) => total + (Array.isArray(run?.results) ? run.results.length : 0), 0);
+async function inspectReport(file, format) {
+  const stat = await fs.lstat(file);
+  if (!stat.isFile() || stat.nlink !== 1 || !stat.size) throw new Error("missing audit report");
+  const raw = await fs.readFile(file, "utf8");
+  if (format === "text") {
+    if (!raw.trim()) throw new Error("empty text report");
+    return 0;
+  }
+  const report = JSON.parse(raw);
+  if (format === "json") {
+    if (typeof report?.ok !== "boolean") throw new Error("invalid audit report");
+    return 0;
+  }
+  if (!Array.isArray(report?.runs) || !report.runs.length) throw new Error("missing SARIF runs");
+  let count = 0;
+  for (const run of report.runs) {
+    if (!Array.isArray(run?.results)
+        || run.results.some((item) => !item || typeof item !== "object" || Array.isArray(item))) {
+      throw new Error("invalid SARIF results");
+    }
+    count += run.results.length;
+  }
+  return count;
 }
 
 async function writeGithubFile(file, body, { appendFile }) {
@@ -226,28 +247,24 @@ export function defaultSpawn({ execPath, cliPath, args, cwd, env }) {
   });
 }
 
-async function writeReportFile(cwd, out, body, writeFile, mkdir) {
-  const target = path.resolve(cwd, out);
-  await mkdir(path.dirname(target), { recursive: true });
-  await writeFile(target, body);
+// Diagnostics may create a report, but must never overwrite an earlier one.
+async function writeDiagnostic(cwd, out, message, ruleId, deps) {
+  try {
+    await assertWorkspaceOut(cwd, out, deps);
+    const body = JSON.stringify(inputErrorSarif(message, ruleId), null, 2);
+    const writeFile = deps.writeFile || fs.writeFile;
+    await writeFile(path.resolve(cwd, out), `${body}\n`, { flag: "wx", mode: 0o600 });
+    return out;
+  } catch {
+    return "";
+  }
 }
 
 async function failClosed(env, deps, io, { out, format, error, ruleId = "action_input_invalid" }) {
-  const writeFile = deps.writeFile || fs.writeFile;
-  const mkdir = deps.mkdir || fs.mkdir;
   const cwd = env.GITHUB_WORKSPACE || process.cwd();
-  if (format === "sarif") {
-    try {
-      await assertWorkspaceOut(cwd, out, deps);
-      await writeReportFile(cwd, out, `${JSON.stringify(inputErrorSarif(error.message, ruleId), null, 2)}\n`, writeFile, mkdir);
-    } catch {
-      out = "";
-    }
-  } else {
-    out = "";
-  }
+  const report = format === "sarif" ? await writeDiagnostic(cwd, out, error.message, ruleId, deps) : "";
   await writeOutputs(env, {
-    "sarif-path": format === "sarif" ? out : "",
+    "sarif-path": report,
     ok: "false",
     origin: "",
   }, io);
@@ -259,8 +276,6 @@ async function failClosed(env, deps, io, { out, format, error, ruleId = "action_
 }
 
 export async function runAction(env = process.env, deps = {}) {
-  const writeFile = deps.writeFile || fs.writeFile;
-  const mkdir = deps.mkdir || fs.mkdir;
   const spawnImpl = deps.spawnImpl || defaultSpawn;
   const cwd = env.GITHUB_WORKSPACE || process.cwd();
   const actionRoot = env.GITHUB_ACTION_PATH || REPO_ROOT;
@@ -283,37 +298,46 @@ export async function runAction(env = process.env, deps = {}) {
 
   const args = buildCliArgs(inputs);
   const cliPath = path.join(actionRoot, "cli.mjs");
-  const result = await spawnImpl({
-    execPath: process.execPath,
-    cliPath,
-    args,
-    cwd,
-    env: sanitizeEnv(env),
-  });
-  if (result.stderr) process.stderr.write(result.stderr);
-  if (result.stdout) process.stdout.write(result.stdout);
+  // Only inspect this invocation's output. A nonzero exit can still produce
+  // valid findings, and identical reports can be written on successive runs.
+  const target = path.resolve(cwd, inputs.out);
+  const dir = await fs.mkdtemp(path.join(path.dirname(target), ".audit-"));
+  const staged = path.join(dir, "report");
+  let result;
+  let ok = false;
+  let report = "";
+  let findingCount = "unavailable";
+  try {
+    args[args.indexOf("--out") + 1] = path.relative(cwd, staged);
+    result = await spawnImpl({
+      execPath: process.execPath,
+      cliPath,
+      args,
+      cwd,
+      env: sanitizeEnv(env),
+    });
+    if (result.stderr) process.stderr.write(result.stderr);
+    if (result.stdout) process.stdout.write(result.stdout);
 
-  let ok = result.status === 0;
-  let findingCount = 0;
-  if (inputs.format === "sarif") {
     try {
-      const raw = await fs.readFile(path.resolve(cwd, inputs.out), "utf8");
-      findingCount = countSarifFindings(JSON.parse(raw));
+      const count = await inspectReport(staged, inputs.format);
+      await assertWorkspaceOut(cwd, inputs.out, deps);
+      await fs.rename(staged, target);
+      ok = result.status === 0;
+      report = inputs.out;
+      findingCount = count;
     } catch {
-      ok = false;
-      findingCount = 1;
-      await writeReportFile(
-        cwd,
-        inputs.out,
-        `${JSON.stringify(inputErrorSarif("seller contract audit failed", "action_audit_failed"), null, 2)}\n`,
-        writeFile,
-        mkdir,
-      );
+      if (inputs.format === "sarif") {
+        report = await writeDiagnostic(cwd, inputs.out, "seller contract audit failed", "action_audit_failed", deps);
+        if (report) findingCount = 1;
+      }
     }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
   }
 
   await writeOutputs(env, {
-    "sarif-path": inputs.out,
+    "sarif-path": report,
     ok: ok ? "true" : "false",
     origin: inputs.origin,
   }, io);

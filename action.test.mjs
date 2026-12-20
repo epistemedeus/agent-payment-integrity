@@ -265,7 +265,8 @@ test("runAction fail-closes when the CLI exits nonzero and still exposes SARIF",
         assert.equal(args[0], "audit");
         assert.equal("GITHUB_TOKEN" in env, false);
         assert.equal(args.includes("scaffold"), false);
-        await fs.writeFile(path.join(dir, "audit-result.sarif"), `${JSON.stringify(toSarif(failing), null, 2)}\n`);
+        const out = args[args.indexOf("--out") + 1];
+        await fs.writeFile(path.join(dir, out), `${JSON.stringify(toSarif(failing), null, 2)}\n`);
         return { status: 1, stdout: "", stderr: "seller contract audit failed\n" };
       },
     }), /seller contract audit failed/);
@@ -296,7 +297,8 @@ test("runAction passes a bounded audit and records PASS without payment env", as
         captured.push(request);
         assert.equal(request.args[0], "audit");
         assert.equal("GITHUB_TOKEN" in request.env, false);
-        await fs.writeFile(path.join(dir, "audit-result.sarif"), `${JSON.stringify(toSarif(passing), null, 2)}\n`);
+        const out = request.args[request.args.indexOf("--out") + 1];
+        await fs.writeFile(path.join(dir, out), `${JSON.stringify(toSarif(passing), null, 2)}\n`);
         return { status: 0, stdout: "", stderr: "" };
       },
     });
@@ -359,7 +361,7 @@ test("runAction creates parent directories for workspace-relative out", async ()
     }, {
       spawnImpl: async ({ args, env }) => {
         const out = args[args.indexOf("--out") + 1];
-        assert.equal(out, "reports/nested/audit.sarif");
+        assert.equal(path.isAbsolute(out), false);
         assert.equal("NODE_OPTIONS" in env, false);
         assert.equal("GITHUB_ENV" in env, false);
         await fs.stat(path.join(dir, "reports/nested"));
@@ -372,6 +374,8 @@ test("runAction creates parent directories for workspace-relative out", async ()
       },
     }), /seller contract audit failed/);
     assert.equal(sawDir, true);
+    assert.match(await fs.readFile(path.join(dir, "github-output"), "utf8"), /^sarif-path=reports\/nested\/audit\.sarif$/m);
+    assert.deepEqual(await fs.readdir(path.join(dir, "reports/nested")), ["audit.sarif"]);
   });
 });
 
@@ -392,6 +396,101 @@ test("runAction writes fail-closed SARIF when the CLI exits without creating out
   });
 });
 
+test("a reused workspace never supplies findings or a path when the CLI produces no usable report", async () => {
+  const clean = '{"runs":[{"results":[]}]}';
+  const previous = JSON.stringify(inputErrorSarif("earlier run"));
+  for (const [prior, body, status, format = "sarif"] of [
+    [clean, null, 1],
+    [previous, null, 1],
+    ["malformed", null, 1],
+    [clean, null, 0],
+    [clean, "{", 0],
+    [clean, '{"runs":[{}]}', 0],
+    [clean, '{"runs":[{"results":[null]}]}', 1],
+    [clean, "symlink", 0],
+    [clean, "hardlink", 0],
+    [previous, null, 1, "json"],
+    ["old text", null, 1, "text"],
+  ]) {
+    await withTempDir(async (dir) => {
+      const env = {
+        INPUT_ORIGIN: "https://seller.example",
+        INPUT_FORMAT: format,
+        GITHUB_WORKSPACE: dir,
+        GITHUB_OUTPUT: path.join(dir, "outputs"),
+        GITHUB_STEP_SUMMARY: path.join(dir, "summary"),
+      };
+      const target = path.join(dir, "audit-result.sarif");
+      await fs.writeFile(target, prior);
+      const original = await fs.stat(target);
+      let calls = 0;
+      await assert.rejects(runAction(env, {
+        spawnImpl: async ({ args }) => {
+          calls++;
+          assert.equal(await fs.readFile(target, "utf8"), prior);
+          const file = path.join(dir, args[args.indexOf("--out") + 1]);
+          if (body === "symlink") await fs.symlink(target, file);
+          else if (body === "hardlink") await fs.link(target, file);
+          else if (body !== null) await fs.writeFile(file, body);
+          return { status, stdout: "", stderr: "" };
+        },
+      }), /seller contract audit failed/);
+      assert.equal(calls, 1);
+      assert.equal(await fs.readFile(target, "utf8"), prior);
+      assert.equal((await fs.stat(target)).ino, original.ino);
+      assert.equal(await fs.readFile(env.GITHUB_OUTPUT, "utf8"), "sarif-path=\nok=false\norigin=https://seller.example\n");
+      assert.match(await fs.readFile(env.GITHUB_STEP_SUMMARY, "utf8"), /result: FAIL\n- findings: unavailable/);
+      assert.deepEqual((await fs.readdir(dir)).sort(), ["audit-result.sarif", "outputs", "summary"]);
+    });
+  }
+});
+
+test("fresh failed findings and byte-identical recovery are published on a reused path", async () => {
+  await withTempDir(async (dir) => {
+    const target = path.join(dir, "audit-result.sarif");
+    await fs.writeFile(target, "old");
+    const failed = JSON.stringify(toSarif(JSON.parse(await read("action/fixtures/harmless-failing-report.json"))));
+    const clean = JSON.stringify(toSarif(JSON.parse(await read("action/fixtures/harmless-report.json"))));
+    for (const [i, body] of [failed, clean, clean].entries()) {
+      const env = {
+        INPUT_ORIGIN: "https://seller.example",
+        GITHUB_WORKSPACE: dir,
+        GITHUB_OUTPUT: path.join(dir, "outputs-" + i),
+        GITHUB_STEP_SUMMARY: path.join(dir, "summary-" + i),
+      };
+      const action = runAction(env, {
+        spawnImpl: async ({ args }) => {
+          await fs.writeFile(path.join(dir, args[args.indexOf("--out") + 1]), body);
+          return { status: i === 0 ? 1 : 0, stdout: "", stderr: "" };
+        },
+      });
+      if (i === 0) await assert.rejects(action, { exitCode: 1 });
+      else await action;
+      assert.equal(await fs.readFile(target, "utf8"), body);
+      assert.equal(await fs.readFile(env.GITHUB_OUTPUT, "utf8"),
+        `sarif-path=audit-result.sarif\nok=${i !== 0}\norigin=https://seller.example\n`);
+      const summary = await fs.readFile(env.GITHUB_STEP_SUMMARY, "utf8");
+      assert.match(summary, i === 0 ? /result: FAIL\n- findings: 1/ : /result: PASS\n- findings: 0/);
+    }
+  });
+});
+
+test("invalid input cannot overwrite a prior report at the fallback path", async () => {
+  await withTempDir(async (dir) => {
+    const target = path.join(dir, "audit-result.sarif");
+    await fs.writeFile(target, "previous");
+    const output = path.join(dir, "outputs");
+    await assert.rejects(runAction({
+      INPUT_ORIGIN: "https://seller.example",
+      INPUT_OUT: "../escape",
+      GITHUB_WORKSPACE: dir,
+      GITHUB_OUTPUT: output,
+    }), /workspace-relative/);
+    assert.equal(await fs.readFile(target, "utf8"), "previous");
+    assert.equal(await fs.readFile(output, "utf8"), "sarif-path=\nok=false\norigin=\n");
+  });
+});
+
 test("assertWorkspaceOut refuses symlinks and parent escapes", async () => {
   await withTempDir(async (dir) => {
     const outside = await fs.mkdtemp(path.join(os.tmpdir(), "integrity-escape-"));
@@ -401,7 +500,9 @@ test("assertWorkspaceOut refuses symlinks and parent escapes", async () => {
       const reports = path.join(dir, "reports");
       await fs.symlink(outside, reports);
       await assert.rejects(assertWorkspaceOut(dir, "reports/audit.sarif"), /workspace/);
+      await assert.rejects(assertWorkspaceOut(dir, "audit.sarif/."), /workspace-relative/);
       await assertWorkspaceOut(dir, "ok/audit.sarif");
+      await assert.rejects(assertWorkspaceOut(dir, "ok"), /regular file/);
       const st = await fs.stat(path.join(dir, "ok"));
       assert.equal(st.isDirectory(), true);
     } finally {

@@ -249,6 +249,15 @@ observed failure, and the checker's version and finding code if available.
 Do not include credentials, payment proofs, or private inputs. A finding
 does not submit an inquiry, commission work, or authorize a retry.
 
+If the checker reads `/openapi.json` and then refuses a redirect at
+`/mpp-openapi.json`, serve that companion document directly. The CLI exits 1
+and writes the refusal to stderr. When the primary GET 200 declaration is
+clear, stderr also names a missing JSON schema or the 1-based
+`--required-paths` entries that lack a guarantee. No route is probed.
+
+For the GitHub Action, read the current `sarif-path` output. If it is empty,
+preserve the prior report and follow the current check instead.
+
 ## Candidate status
 
 This is a reference candidate, not a catalog-indexing guarantee or paid-service

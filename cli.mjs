@@ -105,5 +105,16 @@ async function main() {
 
 main().catch((error) => {
   console.error(`agent-payment-integrity failed: ${error.message}`);
+  if (error.diagnostic?.code === "companion_redirect") {
+    const { document, primary, declaration } = error.diagnostic;
+    console.error(`Blocked at ${document} after reading ${primary}. No route probed.`);
+    if (declaration) {
+      const missing = declaration.decision === "absent";
+      console.error(`The GET 200 declaration ${missing ? "lacks" : "includes"} a JSON response schema.`);
+      const positions = declaration.missingRequiredPathIndexes.map((index) => index + 1);
+      if (positions.length) console.error(`No guarantee for --required-paths entries ${positions.join(", ")} (1-based).`);
+      if (missing) console.error("Publish a 200 application/json schema with the required fields.");
+    }
+  }
   process.exitCode = 1;
 });
