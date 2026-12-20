@@ -541,6 +541,28 @@ test("MPP-only GET retains every exact Tempo offer without requiring an x402 hea
   assert.equal(strict.routes[0].quoteTransport.reason, "raw_headers_unavailable");
 });
 
+test("auditOrigin still probes once after an ordinary MPP 404 or valid pair", async () => {
+  const { x402Document, mppDocument } = documents();
+  x402Document.paths["/read"].get.parameters = [];
+  for (const status of [404, 200]) {
+    const calls = [];
+    const report = await auditOrigin({
+      origin: "https://seller.example", route: "/read", requiredPaths: ["data.value"],
+      requestImpl: async (url) => {
+        calls.push(url.pathname);
+        if (calls.length === 1) return { status: 200, body: Buffer.from(JSON.stringify(x402Document)) };
+        if (calls.length === 2) return { status, body: Buffer.from(JSON.stringify(status === 200 ? mppDocument : {})) };
+        const headers = { "payment-required": x402Header(url.href) };
+        if (status === 200) headers["www-authenticate"] = mppHeader({}, url.hostname);
+        return { status: 402, headers, body: Buffer.alloc(0) };
+      },
+    });
+    assert.deepEqual(calls, ["/openapi.json", "/mpp-openapi.json", "/read"]);
+    assert.equal(report.ok, true);
+    assert.deepEqual(report.routes[0].protocols, status === 200 ? ["mpp", "x402"] : ["x402"]);
+  }
+});
+
 test("passes a dual-rail declaration bound to the full runtime request", async () => {
   const report = await auditIntegrity({
     origin: "https://example.com",

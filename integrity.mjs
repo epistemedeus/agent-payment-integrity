@@ -325,7 +325,10 @@ class DocumentHttpError extends Error {
 }
 
 async function fetchJsonResponse(url, { requestImpl = requestPinned, requestOptions = {} } = {}) {
-  const response = await requestImpl(url, requestOptions);
+  return parseJsonResponse(await requestImpl(url, requestOptions));
+}
+
+function parseJsonResponse(response) {
   if (response.status !== 200) throw new DocumentHttpError(response);
   try {
     return { document: JSON.parse(response.body.toString("utf8")), response };
@@ -887,24 +890,7 @@ function publicEconomics(offer) {
   };
 }
 
-export async function auditIntegrity({
-  origin,
-  x402Document,
-  mppDocument = null,
-  requireBazaar = false,
-  requirePurchaseEvidence = false,
-  purchaseEvidenceLink = null,
-  purchaseEvidenceLoader = null,
-  route: requestedRoute = null,
-  method: requestedMethod = "GET",
-  requiredPaths = [],
-  maxRoutes = DEFAULT_MAX_ROUTES,
-  requestImpl = requestPinned,
-  quoteTransport = null,
-} = {}) {
-  const quoteMode = parseQuoteTransportOption(quoteTransport);
-  const base = normalizeOrigin(origin);
-  if (!isPlainObject(x402Document)) throw new Error("x402 OpenAPI document is required");
+function auditSelection(requestedMethod, requestedRoute, requiredPaths, maxRoutes) {
   const method = String(requestedMethod).toUpperCase();
   if (!SUPPORTED_METHODS.has(method)) throw new Error("method must be GET or POST");
   if (!Array.isArray(requiredPaths) || requiredPaths.length > 16) {
@@ -928,6 +914,84 @@ export async function auditIntegrity({
   ) {
     throw new Error("route must be one exact absolute path without parameters, query, or fragment");
   }
+  return { method, normalizedRequiredPaths };
+}
+
+function missingRequiredPaths(requested, contract) {
+  return requested.filter((path) => !contract.requiredPaths.includes(path));
+}
+
+// In already parsed JSON, every colon outside a string separates a member.
+// Duplicate names (including escaped equivalents) disappear on reserialization.
+function memberCount(json) {
+  const outsideStrings = json.replace(/\\./g, "").replace(/"[^"]*"/g, "");
+  return outsideStrings.match(/:/g)?.length ?? 0;
+}
+
+// Either a paid operation marker or a 402 can inform this static hint.
+// Only paidOperations selects probe targets in an ordinary audit.
+function primaryDeclaration(base, { document, response }, route, method, requiredPaths, maxRoutes) {
+  try {
+    const selection = auditSelection(method, route, requiredPaths, maxRoutes);
+    if (selection.method !== "GET" || typeof route !== "string" || new URL(route, base).pathname !== route
+        || typeof document?.openapi !== "string" || !/^3\.[01]\.\d+$/.test(document.openapi) || !isPlainObject(document.paths)) return null;
+    const item = document.paths[route];
+    const operation = item?.get;
+    const responses = operation?.responses;
+    if (!isPlainObject(item) || "$ref" in item || !isPlainObject(operation) || "$ref" in operation
+        || !isPlainObject(responses)
+        || Object.keys(responses).some((key) => key !== "200" && /^(2|default)/i.test(key))) return null;
+    if (!isPlainObject(responses[402]) && !isPlainObject(operation["x-payment-info"])) return null;
+    if (memberCount(response.body.toString("utf8")) !== memberCount(JSON.stringify(document))) return null;
+
+    // responseDeclaration normally defaults missing status/media to 200/JSON.
+    // Only attribute an omission to a concrete, unambiguous success response.
+    const success = resolveLocalResponseComponent(document, "responses", responses[200]).value;
+    if (!success || typeof success.description !== "string" || "schema" in success) return null;
+    const { content } = success;
+    if (content !== undefined && !isPlainObject(content)) return null;
+    const mediaTypes = Object.keys(content ?? {});
+    if (mediaTypes.length) {
+      const [type] = mediaTypes;
+      const media = content[type];
+      if (mediaTypes.length !== 1 || type.toLowerCase() !== "application/json"
+          || !isPlainObject(media) || "$ref" in media
+          || ("schema" in media && !isPlainObject(media.schema))) return null;
+    }
+    const declaration = responseDeclaration(operation, document);
+    if (declaration.unresolved) return null;
+    const contract = responseContractReport(base, route, selection.method, declaration);
+    if (!["absent", "admissible"].includes(contract.decision)) return null;
+    const missing = missingRequiredPaths(selection.normalizedRequiredPaths, contract);
+    return {
+      decision: contract.decision,
+      missingRequiredPathIndexes: requiredPaths.flatMap((path, index) => missing.includes(path.trim()) ? [index] : []),
+    };
+  } catch {
+    // Invalid selection or unreadable evidence must never mask the refusal.
+    return null;
+  }
+}
+
+export async function auditIntegrity({
+  origin,
+  x402Document,
+  mppDocument = null,
+  requireBazaar = false,
+  requirePurchaseEvidence = false,
+  purchaseEvidenceLink = null,
+  purchaseEvidenceLoader = null,
+  route: requestedRoute = null,
+  method: requestedMethod = "GET",
+  requiredPaths = [],
+  maxRoutes = DEFAULT_MAX_ROUTES,
+  requestImpl = requestPinned,
+  quoteTransport = null,
+} = {}) {
+  const quoteMode = parseQuoteTransportOption(quoteTransport);
+  const base = normalizeOrigin(origin);
+  if (!isPlainObject(x402Document)) throw new Error("x402 OpenAPI document is required");
+  const { method, normalizedRequiredPaths } = auditSelection(requestedMethod, requestedRoute, requiredPaths, maxRoutes);
   const xOperations = paidOperations(x402Document, method);
   const mppOperations = mppDocument ? paidOperations(mppDocument, method) : new Map();
   const availableRoutes = [...new Set([...xOperations.keys(), ...mppOperations.keys()])].sort();
@@ -962,8 +1026,8 @@ export async function auditIntegrity({
     if (responseContract.decision !== "admissible") {
       findings.push(`seller_response_contract_${responseContract.decision}`);
     }
-    for (const path of normalizedRequiredPaths) {
-      if (!responseContract.requiredPaths.includes(path)) findings.push(`seller_response_required_path_missing:${path}`);
+    for (const path of missingRequiredPaths(normalizedRequiredPaths, responseContract)) {
+      findings.push(`seller_response_required_path_missing:${path}`);
     }
 
     if (method === "POST") {
@@ -1191,14 +1255,40 @@ export async function auditOrigin({
   const requestOptions = { userAgent: "agent-payment-integrity/0.1", publicDns };
   const x402Result = await fetchJsonResponse(new URL(x402Path, base), { requestImpl, requestOptions });
   const x402Document = x402Result.document;
-  let mppDocument = null;
-  let mppResponse = null;
+  function companionRedirect(error) {
+    if (x402Path === "/openapi.json" && mppPath === "/mpp-openapi.json") {
+      error.diagnostic = {
+        code: "companion_redirect",
+        document: "/mpp-openapi.json",
+        primary: "/openapi.json",
+        declaration: primaryDeclaration(base, x402Result, route, method, requiredPaths, maxRoutes),
+      };
+    }
+    return error;
+  }
+
+  let mppResponse;
   try {
-    const mppResult = await fetchJsonResponse(new URL(mppPath, base), { requestImpl, requestOptions });
-    mppDocument = mppResult.document;
-    mppResponse = mppResult.response;
+    mppResponse = await requestImpl(new URL(mppPath, base), requestOptions);
   } catch (error) {
-    if (!String(error?.message).includes("HTTP 404")) throw error;
+    if (error?.message === "redirects are not allowed") {
+      throw companionRedirect(new Error("redirects are not allowed"));
+    }
+    throw error;
+  }
+  // Only this request's returned numeric 404 can skip the companion.
+  // Even a DocumentHttpError from a previous request is still a failure.
+  if (mppResponse instanceof Error) throw mppResponse;
+  const { status } = mppResponse;
+  if (Number.isInteger(status) && status >= 300 && status < 400) {
+    throw companionRedirect(new DocumentHttpError(mppResponse));
+  }
+  let mppDocument = null;
+  if (status === 404) {
+    mppResponse = null;
+  } else {
+    mppDocument = parseJsonResponse(mppResponse).document;
+    if (!isPlainObject(mppDocument)) throw new Error("MPP OpenAPI document must be an object");
   }
   const boundRequest = (url, options = {}) => requestImpl(url, { ...requestOptions, ...options });
   const x402Link = x402Result.response.headers?.link || null;
