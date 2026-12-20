@@ -53,7 +53,7 @@ runtime behavior.
 
 ## Try it
 
-For a CLI-only run without Git, use the [versioned release package and checksum](https://github.com/epistemedeus/agent-payment-integrity/releases/tag/v0.1.0-candidate.17).
+For a CLI-only run without Git, use the [versioned release package and checksum](https://github.com/epistemedeus/agent-payment-integrity/releases/tag/v0.1.0-candidate.18).
 Use the source checkout below when developing the checker or running its tests.
 
 To see what a release check can decide, read the
@@ -175,7 +175,7 @@ resolver and fails closed on any non-public answer.
 
 For a GitHub seller repository, copy the [complete workflow](examples/seller-github-action.yml)
 and set `origin` and `route` to your own HTTPS service. This example pins the
-tested Action from [candidate.17](https://github.com/epistemedeus/agent-payment-integrity/releases/tag/v0.1.0-candidate.17):
+tested Action from [candidate.18](https://github.com/epistemedeus/agent-payment-integrity/releases/tag/v0.1.0-candidate.18):
 
 ```yaml
 permissions:
@@ -186,7 +186,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: epistemedeus/agent-payment-integrity@368bbda47e565817f95caeb7a4325543ce9fed7a # v0.1.0-candidate.17
+      - uses: epistemedeus/agent-payment-integrity@59923264d4b2fc3967117f3043f928a5b74c1b20 # v0.1.0-candidate.18
         with:
           origin: https://seller.example
           route: /read

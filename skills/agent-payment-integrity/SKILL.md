@@ -97,7 +97,7 @@ instead of adding package dependencies. Set the seller origin and exact route.
 Keep the verified release's full commit SHA; do not use `@main` or a floating tag.
 
 ```yaml
-- uses: epistemedeus/agent-payment-integrity@368bbda47e565817f95caeb7a4325543ce9fed7a # v0.1.0-candidate.17
+- uses: epistemedeus/agent-payment-integrity@59923264d4b2fc3967117f3043f928a5b74c1b20 # v0.1.0-candidate.18
   with:
     origin: https://seller.example
     route: /exact-paid-path
